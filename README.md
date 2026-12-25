@@ -1,76 +1,87 @@
-# CubeSat ADCS
+# 1U CubeSat Attitude Determination and Control System
 
-Attitude determination and control simulation for a 1U CubeSat in MATLAB/Simulink: B-dot detumbling with magnetorquers, quaternion PD pointing with reaction wheels, and nadir tracking with magnetic wheel desaturation.
+MATLAB and Simulink simulation, verification, and magnetic control analysis for a 1U CubeSat in 500 km low Earth orbit.
 
-The Simulink models are not drawn by hand. Each one is generated from a MATLAB script through the Simulink API (`new_system`, `add_block`, `add_line`), so a model can be rebuilt from scratch with different parameters by rerunning its script.
+![1U CubeSat ADCS Simulation Still](media/cubesat_adcs_still.png)
 
-Report with the derivations and the debugging history: [`docs/CubeSat_ADCS_Report.pdf`](docs/CubeSat_ADCS_Report.pdf).
+![3D Simulation Highlights](media/cubesat_adcs_loop.gif)
 
-## Models
+- Full 1080p60 animation: [media/cubesat_adcs_animation_1080p60.mp4](media/cubesat_adcs_animation_1080p60.mp4)
+- Offline and GitHub Pages interactive 3D viewer: [web/index.html](web/index.html)
+- Technical report with step-by-step derivations: [docs/CubeSat_ADCS_Report.pdf](docs/CubeSat_ADCS_Report.pdf)
 
-| Script | Generates | What it simulates |
+## What Was Fixed in Part 1
+
+Auditing the original repository uncovered four concrete bugs:
+
+1. **Fixed inertial magnetic field in detumbling:** `build_bdot_detumble.m` used a constant field `[2e-5; 0; 4e-5]` T over 1000 s. Magnetic torque is always perpendicular to `B`, so the component along `B` is conserved: angular rate dropped from `0.734847 rad/s` (`42.10 deg/s`) to `0.402492 rad/s` (`23.06 deg/s`) and stayed there permanently.
+2. **Excessive B-cross gain (`k = 4e5`):** Even with a rotating tilted dipole field, `k = 4e5` kills the transverse spin immediately and locks the remaining spin onto `B`, stalling detumbling past 12 hours. Replacing the field with a rotating tilted dipole and setting the gain from Avanzini and Giulietti (2012) reduces 51.6 deg orbit detumbling to `49.3 min` (`< 1 deg/s`) and `0.1038 deg/s` at 90 min.
+3. **Nadir constant steady error:** Damping the absolute body rate while tracking a frame rotating at `n = 1.1e-3 rad/s` left a steady offset of `2 asin(Kd n / Kp) = 2.0169 deg`. Damping the rate relative to the rotating target frame with gyroscopic feedforward lowers steady ideal error to `0.003188 deg` (`< 0.01 deg`).
+4. **Inverted magnetic momentum-dumping sign:** The original `Mag_Control` block commanded `m = -K(H x B)`, whose cross product with `B` added energy to the wheels and fought orbital pitch momentum. Reversing the sign and dumping only excess reaction wheel momentum unloads wheel speed from `26.93` to `0.2530 rad/s`.
+
+## Part 2: Realistic 1U CubeSat Model
+
+`build_realistic_adcs.m` builds `models/CubeSat_ADCS_Realistic.slx` with seven subsystems (`Orbit_And_Environment`, `Spacecraft_Dynamics`, `Actuators`, `Sensors`, `Attitude_MEKF`, `Mode_Manager` in Stateflow, and `Controllers`) and an `InitFcn` callback so the model opens and runs directly in Simulink.
+
+- **Orbit and environment:** 500 km LEO with J2 oblateness, embedded degree-13 IGRF-13 (epoch 2025.0, `0.0000 nT` max difference vs MATLAB `igrfmagm`), Sun ephemeris with cylindrical Earth eclipse, and gravity-gradient, residual-dipole, aerodynamic-drag, and solar-radiation-pressure torques.
+- **Spacecraft:** Asymmetric 1U inertia matrix (`diag([2.1, 1.9, 2.4])e-3` with off-diagonal products).
+- **Actuators:** ISISPACE iMTQ magnetorquers (`0.20 A m^2` limit, strict `0.2 s / 1.0 s` blanking so dipole is identically `0` on every magnetometer sample) and three CubeSpace CW0017 reaction wheels (`0.23 mN m`, `8000 RPM` rated, `10000 RPM` max, viscous and Coulomb friction).
+- **Sensors and estimation:** PNI RM3100 magnetometer, Bosch BMI088 gyroscope, six NanoSSOC-A60 sun sensors with eclipse blackout, and a 6-state multiplicative extended Kalman filter (Markley, 2003).
+- **Mode manager:** Stateflow chart switching across `Detumble`, `Nadir_Pointing`, and `Desaturation` with hysteresis and a `2.5 deg/s` slew-rate cap.
+
+### Verification Gate Results (MATLAB R2024b)
+
+| Gate | Measured Result | Status |
 |---|---|---|
-| `build_bdot_detumble.m` | `CubeSat_ACS_Final_Verified` | Detumbling from a high initial tumble (0.5, -0.5, 0.2 rad/s) with a B-dot law on the magnetorquers |
-| `build_rwa_pointing.m` | `CubeSat_RWA_Simple` | Three reaction wheels with a quaternion PD law and torque saturation |
-| `build_adcs_nadir.m` | `CubeSat_ADCS_Nadir` | Nadir pointing: the target quaternion pitches at orbital rate, wheels track it, magnetorquers unload the wheels |
-| `build_and_animate.m` | `CubeSat_Master_Build` | Wheels and magnetorquers together, followed by a 3D animation of the attitude history |
+| 1A: Fixed-field reproduction | `0.402492` vs exact `0.402492 rad/s` | PASS |
+| 1B: Tilted-dipole AG2012 detumble | `0.1038 deg/s` at 90 min, `t < 1 deg/s = 49.3 min` | PASS |
+| 1C: Nadir relative-rate fix | Absolute `2.0169 deg`, fixed `0.003188 deg`, wheel `26.93 -> 0.2530 rad/s` | PASS |
+| 1D: RWA momentum conservation | Relative drift `1.199e-11` | PASS |
+| 2A: Part 2 ideal match to Part 1 | `0.1038` vs `0.1078 deg/s` (diff `0.0040 deg/s`) | PASS |
+| 2B: Asymmetric torque-free conservation | KE drift `2.421e-11`, `|H_I|` drift `1.423e-09` | PASS |
+| 2C: MEKF consistency and MTQ blanking | `100.0%` within `+/-3 sigma`, mean NEES `4.91`, `max |m| @ mag = 0.00` | PASS |
+| 2D: Manual Simulink open and run | Runs after `clear adcs_*`, `max |m| @ mag = 0.00` | PASS |
+| 2E: 200-run Monte Carlo (estimated attitude) | `0/200` failed, detumble med `55.4 min` (P95 `75.2 min`), est. nadir med `0.091 deg` (P95 `0.110 deg`), min wheel margin `90.5%` | PASS |
 
-Pre-built copies of the four models are in `models/`.
+The estimated nadir error is the error the on-board filter sees. The true pointing error is larger because the filter has no Sun reference in eclipse: the per-run mean has a median of `0.60 deg`, a P95 of `1.25 deg` and a maximum of `2.08 deg` over the 200 runs. In the nominal run it averages `0.16 deg` in sunlight and `1.59 deg` in eclipse, with a peak of `7.5 deg`. The filter was overconfident (mean NEES above 30) in 3 of the 200 runs.
 
-## Method
+## Part 3: Magnetic Control Analysis
 
-- **Kinematics and dynamics.** Scalar-first quaternion kinematics, `q_dot = 0.5 * Xi(q) * w`, and Euler's equations with the wheel momentum included. Fixed-step RK4 (`ode4`).
-- **Detumbling.** The magnetometer derivative is approximated from the body rate, `B_dot ≈ -w × B`, so the dipole command `m = -k (B × w)` needs only a magnetometer and a gyroscope. Torque is `m × B`.
-- **Pointing.** PD on the vector part of the error quaternion and on the body rate, with each wheel torque saturated.
-- **Desaturation.** A magnetic dipole proportional to the cross product of the total angular momentum (body plus wheels) and the field, limited to the magnetorquer capacity.
-- **Environment.** The magnetic field is a simple rotating vector of fixed magnitude, parameterised by the orbital rate. It is not IGRF.
+- **Sharp detumbling decay rate (`src/part3_question_a_orbits.m`):** For `x' = -kappa (I - b b^T) x` with `|b'| <= W`, the exact supremum decay rate over all 3D unit-sphere curves is `(2/3) kappa` for `0 < kappa < 2W` (attained by small circles up to `sqrt(27/8) W` and by 90-deg-corner great-circle polygons up to `2W`) and `kappa/2 - sqrt(kappa^2/4 - W^2)` for `kappa >= 2W` (proved via a quadratic cone barrier), with a discontinuous drop of `W/3` at `kappa = 2W` and sharp constant `C* = 4/3`. Pulsed ON/OFF gain breaks `O(1/kappa)` freezing with logarithmic growth in `kappa_max / W`.
+  The full proofs are in a manuscript in preparation and have not been peer reviewed.
+- **200-run 5-law detumbling benchmark (`src/part3_detumble_benchmark.m`):** On 200 identical randomized realistic 1U cases, the zero-ephemeris Question A spectral momentum-scaled law achieves `45.03 min` median detumbling (vs `58.23 min` for Avanzini-Giulietti 2012, `-22.7%`, and `43.64 min` for Willis et al. 2024 at half the mean magnetic energy: `5.94` vs `12.06 A^2 m^4 s`). The projection law of Invernizzi and Lovera (2020) is the fastest of the five at `37.76 min`, with `6.33 A^2 m^4 s`. CasADi/IPOPT bang-bang minimum-time bounds are `6.14` to `15.84 min`.
+- **Magnetic-only nadir pointing (`src/part3_magnetic_only_pointing.m`):** This is an ideal case with perfect attitude knowledge, a field that repeats every orbit, and no drag, solar-pressure or residual-dipole torques. Under full reaction-wheel failure on a 500 km 70 deg IGRF-13 orbit, DPRE periodic LQR converges in 5 sweeps (rel diff `2.75e-14`) with all six Floquet multipliers strictly inside the unit circle (`max |mu| = 0.01788 < 1`). On a 5-orbit nonlinear quaternion test from `55.0 deg`, PLQR and CasADi/qpOASES MPC both converge to `< 0.0001 deg`, with MPC reducing magnetic control energy by `32.4%` (`5.152` vs `7.624 A^2 m^4 s`).
 
-Parameters of the nadir-pointing model:
+## Reproducing Everything
 
-| Quantity | Value |
-|---|---|
-| Body inertia | diag(0.002, 0.002, 0.002) kg·m² |
-| Wheel inertia | 1e-5 kg·m² per axis |
-| Field magnitude | 40 µT |
-| Orbital rate | 1.1e-3 rad/s |
-| PD gains | Kp = 5e-4, Kd = 8e-3 |
-| Wheel torque limit | 1e-3 N·m |
-| Magnetorquer limit | 0.2 A·m² |
-| Sample time | 0.1 s |
+Requirements: MATLAB R2024b (Simulink, Stateflow, Aerospace Toolbox, Control System Toolbox, Optimization Toolbox, Parallel Computing Toolbox) and CasADi 3.8.2 with IPOPT/qpOASES.
 
-## Results
-
-The report finds detumbling complete within roughly 90 minutes of simulated time, and stable tracking from the nadir controller. It also covers two problems found on the way:
-
-- The first generated model would not compile because Simulink could not infer signal dimensions inside the MATLAB Function blocks. The fix was to set the port sizes explicitly from the build script.
-- The first B-dot gain (1e-4) gave a time constant of about 300 years. A back-of-envelope check against the inertia and field strength showed the gain was the problem; it was raised to 4e5, with the dipole clamped at 0.2 A·m² and the quaternion renormalised in the integrator loop.
-
-## Running it
-
-Requires MATLAB with Simulink (developed on R2024b).
+From the repository root in MATLAB:
 
 ```matlab
-build_adcs_nadir      % builds the model, runs it, leaves the logs in the workspace
-visualize_cubesat     % 3D animation from the logged quaternion (Q_Log)
+reproduce_all
 ```
 
-Each build script clears the workspace, writes its parameters to the base workspace, creates the model, and runs it.
+To run only the automated verification gate suite on saved results:
 
-## Limitations
+```matlab
+addpath('tests');
+run_all_gates(false)
+```
 
-- Ideal sensors: no noise, bias or estimator. The controller reads the true state.
-- Simplified magnetic field and no disturbance torques (gravity gradient, drag, solar pressure, residual dipole).
-- Identical inertia on all three axes.
+To inspect the interactive 3D animation offline, open `web/index.html` in any modern browser.
 
-## Roadmap
+## Repository Structure
 
-- [ ] IGRF magnetic field along a propagated orbit
-- [ ] Magnetometer, gyroscope and sun-sensor models with noise and bias
-- [ ] Attitude estimation (multiplicative extended Kalman filter) in the loop
-- [ ] Gravity-gradient, aerodynamic and residual-dipole torques
-- [ ] Realistic inertia tensor and wheel limits; a 3U configuration
-- [ ] Monte Carlo over initial tumble rates and parameter errors
+- `build_bdot_detumble.m`, `build_adcs_nadir.m`, `build_rwa_pointing.m`, `build_realistic_adcs.m`: Simulink model builders
+- `models/`: Generated `.slx` Simulink models
+- `src/`: Physics, IGRF-13, disturbances, MEKF, Part 1/2/3 verification, figure generation, and animation data export
+- `tests/run_all_gates.m`: Automated pass/fail gate suite
+- `reproduce_all.m`: Master script rebuilding all models, running all cases, and regenerating all figures
+- `docs/CubeSat_ADCS_Report.pdf` and `docs/figures/`: Full technical report and vector/PNG figures
+- `media/`: Rendered 1080p60 animation, README loop, hero still, and Earth textures
+- `web/`: Offline and GitHub Pages Three.js interactive 3D viewer
 
-## Context
+## Credits
 
-Individual project, Aerospace Engineering, Zewail City of Science and Technology (February 2026). More of my work: [portfolio](https://naqeeb1124.github.io/abdelrahman-portfolio/).
+Earth imagery: NASA Blue Marble and Black Marble, and [Solar System Scope](https://www.solarsystemscope.com/textures/) textures ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), used in the animation and the still image with lighting and color changes. The browser viewer uses [Three.js](https://threejs.org/) (MIT).

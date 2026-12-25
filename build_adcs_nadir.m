@@ -1,254 +1,271 @@
-%% 1. CLEANUP & INITIALIZATION
-close all; clear; clc;
-
-% --- Simulation Parameters ---
-modelName = 'CubeSat_ADCS_Nadir';
-T_sample = 0.1;        
-T_sim = 5000;          % 5000s = ~1.5 orbits
-
-% --- Physics Constants (1U CubeSat) ---
-J_body = diag([0.002, 0.002, 0.002]); 
-J_inv = inv(J_body);
-
-% --- Reaction Wheels ---
-J_w_val = 1e-5;
-J_wheel = diag([J_w_val, J_w_val, J_w_val]); 
-J_wheel_inv = inv(J_wheel);
-
-% --- Magnetorquers ---
-Max_Dipole = 0.2;      
-K_desat = 1e4;         
-
-% --- Orbit / Environment ---
-B_mag = 40e-6;         
-n_orbit = 0.0011;      % Orbital Rate (rad/s)
-
-% --- Initial Conditions ---
-Init_Quat = [1; 0; 0; 0];         % Start aligned
-Init_Rates = [0.0; -n_orbit; 0.0];% Start matching orbit pitch
-Init_Wheel_Speed = [0; 0; 0];     
-
-% --- Controller Gains (Nadir Pointing) ---
-% We tune these to track a moving target
-Kp = 5e-4;   
-Kd = 8e-3;   
-Tau_Max = 1e-3; 
-
-% --- Workspace Push ---
-assignin('base', 'J_body', J_body);
-assignin('base', 'J_inv', J_inv);
-assignin('base', 'J_wheel', J_wheel);
-assignin('base', 'J_wheel_inv', J_wheel_inv);
-assignin('base', 'Init_Quat', Init_Quat);
-assignin('base', 'Init_Rates', Init_Rates);
-assignin('base', 'Init_Wheel_Speed', Init_Wheel_Speed);
-assignin('base', 'Kp', Kp);
-assignin('base', 'Kd', Kd);
-assignin('base', 'Tau_Max', Tau_Max);
-assignin('base', 'T_sample', T_sample);
-assignin('base', 'B_mag', B_mag);
-assignin('base', 'n_orbit', n_orbit);
-assignin('base', 'Max_Dipole', Max_Dipole);
-assignin('base', 'K_desat', K_desat);
-
-%% 2. CREATE MODEL
-if bdIsLoaded(modelName), close_system(modelName, 0); end
-new_system(modelName);
-open_system(modelName);
-set_param(modelName, 'SolverType', 'Fixed-step');
-set_param(modelName, 'Solver', 'ode4'); 
-set_param(modelName, 'FixedStep', 'T_sample');
-set_param(modelName, 'StopTime', num2str(T_sim));
-% Save data to Workspace for the animation script
-set_param(modelName, 'ReturnWorkspaceOutputs', 'on'); 
-
-%% 3. DEFINE SCRIPTS
-
-% --- 1. Environment (Same as before) ---
-script_env = [
-    "function B_body = fcn(q, t, B_mag, n)"
-    "    % Simple Rotating Magnetic Field Model"
-    "    B_inertial = B_mag * [cos(n*t); sin(n*t); 0.5*sin(2*n*t)];"
-    "    "
-    "    q_conj = [q(1); -q(2); -q(3); -q(4)];"
-    "    dcm = [1-2*(q(3)^2+q(4)^2), 2*(q(2)*q(3)+q(1)*q(4)), 2*(q(2)*q(4)-q(1)*q(3));"
-    "           2*(q(2)*q(3)-q(1)*q(4)), 1-2*(q(2)^2+q(4)^2), 2*(q(3)*q(4)+q(1)*q(2));"
-    "           2*(q(2)*q(4)+q(1)*q(3)), 2*(q(3)*q(4)-q(1)*q(2)), 1-2*(q(2)^2+q(3)^2)];"
-    "    B_body = dcm * B_inertial;"
-    "end"
-];
-
-% --- 2. Mag Control (Same as before) ---
-script_mag = [
-    "function [tau_mag, m_cmd] = fcn(B_body, w, Om, J, Jw, K, m_max)"
-    "    H_total = J*w + Jw*Om;"
-    "    m_ideal = -K * cross(H_total, B_body);"
-    "    m_cmd = zeros(3,1);"
-    "    for i=1:3, m_cmd(i) = max(min(m_ideal(i), m_max), -m_max); end"
-    "    tau_mag = cross(m_cmd, B_body);"
-    "end"
-];
-
-% --- 3. RW Control (UPDATED FOR NADIR POINTING) ---
-% KEY CHANGE: This block now accepts time 't' and orbit rate 'n'
-% It calculates a target quaternion that rotates with the orbit.
-script_rw = [
-    "function tau_w = fcn(q, w, t, n, Kp, Kd, tau_max)"
-    "    tau_w = zeros(3,1);"
-    "    q = q(:); w = w(:);"
-    "    "
-    "    % 1. GENERATE MOVING TARGET (NADIR)"
-    "    % To point at Earth, we must pitch at rate 'n'"
-    "    % Angle theta = n * t"
-    "    theta = n * t;"
-    "    "
-    "    % Target Quaternion: Rotation about Y-axis by theta"
-    "    % (This assumes Y-axis is perpendicular to orbit plane)"
-    "    qt = [cos(theta/2); 0; sin(theta/2); 0];"
-    "    "
-    "    % 2. CALCULATE ERROR QUATERNION"
-    "    % q_err = q_target_conjugate * q_current"
-    "    qt_c = [qt(1); -qt(2); -qt(3); -qt(4)];"
-    "    "
-    "    % Quaternion Multiplication"
-    "    qe = zeros(4,1);"
-    "    qe(1) = qt_c(1)*q(1) - qt_c(2)*q(2) - qt_c(3)*q(3) - qt_c(4)*q(4);"
-    "    qe(2) = qt_c(1)*q(2) + qt_c(2)*q(1) + qt_c(3)*q(4) - qt_c(4)*q(3);"
-    "    qe(3) = qt_c(1)*q(3) - qt_c(2)*q(4) + qt_c(3)*q(1) + qt_c(4)*q(2);"
-    "    qe(4) = qt_c(1)*q(4) + qt_c(2)*q(3) - qt_c(3)*q(2) + qt_c(4)*q(1);"
-    "    "
-    "    % Shortest path check"
-    "    if qe(1) < 0, qe = -qe; end"
-    "    "
-    "    % 3. TARGET ANGULAR VELOCITY"
-    "    % We don't want to stop (w=0), we want to pitch (w = [0; n; 0])"
-    "    w_targ = [0; n; 0];"
-    "    w_err = w - w_targ;"
-    "    "
-    "    % 4. PD CONTROL"
-    "    e_vec = qe(2:4);"
-    "    tau_body_cmd = -Kp * e_vec - Kd * w_err;"
-    "    "
-    "    tau_w_raw = -tau_body_cmd;"
-    "    for i=1:3, tau_w(i) = max(min(tau_w_raw(i), tau_max), -tau_max); end"
-    "end"
-];
-
-% --- 4. Dynamics (Same as before) ---
-script_dyn = [
-    "function [q_dot, w_dot, Om_dot] = fcn(q, w, Om, tau_w, tau_mag, J, J_inv, Jw, Jw_inv)"
-    "    q = q(:); w = w(:); Om = Om(:); tau_w = tau_w(:); tau_mag = tau_mag(:);"
-    "    q_dot = 0.5 * [ -q(2)*w(1) - q(3)*w(2) - q(4)*w(3);"
-    "                     q(1)*w(1) - q(4)*w(2) + q(3)*w(3);"
-    "                     q(4)*w(1) + q(1)*w(2) - q(2)*w(3);"
-    "                    -q(3)*w(1) + q(2)*w(2) + q(1)*w(3) ];"
-    "    H = J*w + Jw*Om;"
-    "    w_dot = J_inv * ( -tau_w + tau_mag - cross(w, H) );"
-    "    Om_dot = Jw_inv * tau_w;"
-    "end"
-];
-
-% --- 5. Norm Helper ---
-script_norm = [
-    "function q_clean = fcn(q)"
-    "    q = q(:); n = norm(q); if n < 1e-12, n = 1; end; q_clean = q / n;"
-    "end"
-];
-
-%% 4. BUILD BLOCKS
-sf = sfroot;
-% Add Blocks
-add_block('simulink/User-Defined Functions/MATLAB Function', [modelName '/Environment']);
-sf.find('Path', [modelName '/Environment'], '-isa', 'Stateflow.EMChart').Script = char(join(script_env, newline));
-
-add_block('simulink/User-Defined Functions/MATLAB Function', [modelName '/Mag_Control']);
-sf.find('Path', [modelName '/Mag_Control'], '-isa', 'Stateflow.EMChart').Script = char(join(script_mag, newline));
-
-add_block('simulink/User-Defined Functions/MATLAB Function', [modelName '/RW_Control']);
-sf.find('Path', [modelName '/RW_Control'], '-isa', 'Stateflow.EMChart').Script = char(join(script_rw, newline));
-
-add_block('simulink/User-Defined Functions/MATLAB Function', [modelName '/Dynamics']);
-sf.find('Path', [modelName '/Dynamics'], '-isa', 'Stateflow.EMChart').Script = char(join(script_dyn, newline));
-
-add_block('simulink/User-Defined Functions/MATLAB Function', [modelName '/Norm']);
-sf.find('Path', [modelName '/Norm'], '-isa', 'Stateflow.EMChart').Script = char(join(script_norm, newline));
-
-% Integrators
-add_block('simulink/Continuous/Integrator', [modelName '/Int_q']);
-set_param([modelName '/Int_q'], 'InitialCondition', 'Init_Quat');
-
-add_block('simulink/Continuous/Integrator', [modelName '/Int_w']);
-set_param([modelName '/Int_w'], 'InitialCondition', 'Init_Rates');
-
-add_block('simulink/Continuous/Integrator', [modelName '/Int_Om']);
-set_param([modelName '/Int_Om'], 'InitialCondition', 'Init_Wheel_Speed');
-
-% Sources
-add_block('simulink/Sources/Clock', [modelName '/Clock']);
-consts = {'B_mag','n_orbit','J_body','J_inv','J_wheel','J_wheel_inv','Kp','Kd','Tau_Max','K_desat','Max_Dipole'};
-for i=1:length(consts)
-    add_block('simulink/Sources/Constant', [modelName '/' consts{i}]); 
-    set_param([modelName '/' consts{i}], 'Value', consts{i}); 
+function sim_out = build_adcs_nadir(config)
+if nargin < 1
+    config = struct();
+end
+repo_root = fileparts(mfilename('fullpath'));
+addpath(fullfile(repo_root, 'src'));
+models_dir = fullfile(repo_root, 'models');
+if ~exist(models_dir, 'dir')
+    mkdir(models_dir);
 end
 
-% Sinks (Logging)
-add_block('simulink/Sinks/To Workspace', [modelName '/Q_Log']);
-set_param([modelName '/Q_Log'], 'SaveFormat', 'Array');
+model_name = 'CubeSat_ADCS_Nadir';
+sample_time_s = get_opt(config, 'sample_time_s', 0.1);
+stop_time_s = get_opt(config, 'stop_time_s', 5000);
+inertia_body = get_opt(config, 'inertia_body', diag([0.002, 0.002, 0.002]));
+inertia_body_inv = inv(inertia_body);
+inertia_wheel = get_opt(config, 'inertia_wheel', diag([1e-5, 1e-5, 1e-5]));
+inertia_wheel_inv = inv(inertia_wheel);
+kp_gain = get_opt(config, 'kp_gain', 5e-4);
+kd_gain = get_opt(config, 'kd_gain', 8e-3);
+wheel_torque_limit_nm = get_opt(config, 'wheel_torque_limit_nm', 1e-3);
+dipole_limit_am2 = get_opt(config, 'dipole_limit_am2', 0.2);
+desat_gain = get_opt(config, 'desat_gain', 2e-3);
+field_mag_t = get_opt(config, 'field_mag_t', 40e-6);
+mean_motion_rad_s = get_opt(config, 'mean_motion_rad_s', 1.1e-3);
+use_relative_damping = get_opt(config, 'use_relative_damping', 1);
+initial_quaternion = get_opt(config, 'initial_quaternion', [0.92388; 0.22094; -0.22094; 0.22094]);
+initial_quaternion = initial_quaternion(:) / norm(initial_quaternion);
+initial_rates_rad_s = get_opt(config, 'initial_rates_rad_s', [0.01; mean_motion_rad_s - 0.01; 0.005]);
+initial_wheel_speed_rad_s = get_opt(config, 'initial_wheel_speed_rad_s', [20; -15; 10]);
 
-%% 5. WIRE IT UP
-% Norm
-add_line(modelName, 'Int_q/1', 'Norm/1');
+assignin('base', 'nadir_inertia_body', inertia_body);
+assignin('base', 'nadir_inertia_body_inv', inertia_body_inv);
+assignin('base', 'nadir_inertia_wheel', inertia_wheel);
+assignin('base', 'nadir_inertia_wheel_inv', inertia_wheel_inv);
+assignin('base', 'nadir_kp_gain', kp_gain);
+assignin('base', 'nadir_kd_gain', kd_gain);
+assignin('base', 'nadir_wheel_torque_limit_nm', wheel_torque_limit_nm);
+assignin('base', 'nadir_dipole_limit_am2', dipole_limit_am2);
+assignin('base', 'nadir_desat_gain', desat_gain);
+assignin('base', 'nadir_field_mag_t', field_mag_t);
+assignin('base', 'nadir_mean_motion_rad_s', mean_motion_rad_s);
+assignin('base', 'nadir_use_relative_damping', use_relative_damping);
+assignin('base', 'nadir_initial_quaternion', initial_quaternion);
+assignin('base', 'nadir_initial_rates_rad_s', initial_rates_rad_s(:));
+assignin('base', 'nadir_initial_wheel_speed_rad_s', initial_wheel_speed_rad_s(:));
+assignin('base', 'nadir_sample_time_s', sample_time_s);
 
-% Environment
-add_line(modelName, 'Norm/1', 'Environment/1');     
-add_line(modelName, 'Clock/1', 'Environment/2');    
-add_line(modelName, 'B_mag/1', 'Environment/3');
-add_line(modelName, 'n_orbit/1', 'Environment/4');
+if bdIsLoaded(model_name)
+    close_system(model_name, 0);
+end
+new_system(model_name);
+set_param(model_name, 'SolverType', 'Fixed-step');
+set_param(model_name, 'Solver', 'ode4');
+set_param(model_name, 'FixedStep', 'nadir_sample_time_s');
+set_param(model_name, 'StopTime', num2str(stop_time_s));
+set_param(model_name, 'ReturnWorkspaceOutputs', 'on');
 
-% RW Control (UPDATED WIRING)
-add_line(modelName, 'Norm/1', 'RW_Control/1');      % q
-add_line(modelName, 'Int_w/1', 'RW_Control/2');     % w
-add_line(modelName, 'Clock/1', 'RW_Control/3');     % t (NEW)
-add_line(modelName, 'n_orbit/1', 'RW_Control/4');   % n (NEW)
-add_line(modelName, 'Kp/1', 'RW_Control/5');
-add_line(modelName, 'Kd/1', 'RW_Control/6');
-add_line(modelName, 'Tau_Max/1', 'RW_Control/7');
+sf = sfroot;
 
-% Mag Control
-add_line(modelName, 'Environment/1', 'Mag_Control/1'); 
-add_line(modelName, 'Int_w/1', 'Mag_Control/2');       
-add_line(modelName, 'Int_Om/1', 'Mag_Control/3');      
-add_line(modelName, 'J_body/1', 'Mag_Control/4');
-add_line(modelName, 'J_wheel/1', 'Mag_Control/5');
-add_line(modelName, 'K_desat/1', 'Mag_Control/6');
-add_line(modelName, 'Max_Dipole/1', 'Mag_Control/7');
+add_block('simulink/User-Defined Functions/MATLAB Function', [model_name '/Quaternion_Normalizer']);
+blk_norm = sf.find('Path', [model_name '/Quaternion_Normalizer'], '-isa', 'Stateflow.EMChart');
+blk_norm.Script = char(join([
+    "function quaternion_unit = fcn(quaternion_raw)"
+    "    quaternion_raw = quaternion_raw(:);"
+    "    q_norm = norm(quaternion_raw);"
+    "    if q_norm < 1e-12"
+    "        quaternion_unit = [1; 0; 0; 0];"
+    "    else"
+    "        quaternion_unit = quaternion_raw / q_norm;"
+    "    end"
+    "end"
+], newline));
 
-% Dynamics
-add_line(modelName, 'Norm/1', 'Dynamics/1');        
-add_line(modelName, 'Int_w/1', 'Dynamics/2');       
-add_line(modelName, 'Int_Om/1', 'Dynamics/3');      
-add_line(modelName, 'RW_Control/1', 'Dynamics/4');  
-add_line(modelName, 'Mag_Control/1', 'Dynamics/5'); 
-add_line(modelName, 'J_body/1', 'Dynamics/6');
-add_line(modelName, 'J_inv/1', 'Dynamics/7');
-add_line(modelName, 'J_wheel/1', 'Dynamics/8');
-add_line(modelName, 'J_wheel_inv/1', 'Dynamics/9');
+add_block('simulink/User-Defined Functions/MATLAB Function', [model_name '/Orbital_Magnetic_Field']);
+blk_env = sf.find('Path', [model_name '/Orbital_Magnetic_Field'], '-isa', 'Stateflow.EMChart');
+blk_env.Script = char(join([
+    "function field_body_t = fcn(quaternion_unit, time_s, field_mag_t, mean_motion_rad_s)"
+    "    quaternion_unit = quaternion_unit(:);"
+    "    field_eci = field_mag_t * [cos(mean_motion_rad_s * time_s); sin(mean_motion_rad_s * time_s); 0.5 * sin(2 * mean_motion_rad_s * time_s)];"
+    "    q0 = quaternion_unit(1); q1 = quaternion_unit(2); q2 = quaternion_unit(3); q3 = quaternion_unit(4);"
+    "    dcm_body_from_eci = [1 - 2*(q2^2 + q3^2), 2*(q1*q2 + q0*q3), 2*(q1*q3 - q0*q2); 2*(q1*q2 - q0*q3), 1 - 2*(q1^2 + q3^2), 2*(q2*q3 + q0*q1); 2*(q1*q3 + q0*q2), 2*(q2*q3 - q0*q1), 1 - 2*(q1^2 + q2^2)];"
+    "    field_body_t = dcm_body_from_eci * field_eci;"
+    "end"
+], newline));
 
-% Loops
-add_line(modelName, 'Dynamics/1', 'Int_q/1');
-add_line(modelName, 'Dynamics/2', 'Int_w/1');
-add_line(modelName, 'Dynamics/3', 'Int_Om/1');
+add_block('simulink/User-Defined Functions/MATLAB Function', [model_name '/Magnetic_Wheel_Desaturation']);
+blk_mag = sf.find('Path', [model_name '/Magnetic_Wheel_Desaturation'], '-isa', 'Stateflow.EMChart');
+blk_mag.Script = char(join([
+    "function [magnetic_torque_nm, dipole_cmd_am2] = fcn(field_body_t, wheel_speed_rad_s, inertia_wheel, desat_gain, dipole_limit_am2)"
+    "    field_body_t = field_body_t(:);"
+    "    wheel_speed_rad_s = wheel_speed_rad_s(:);"
+    "    wheel_momentum_nms = inertia_wheel * wheel_speed_rad_s;"
+    "    b_sq = dot(field_body_t, field_body_t);"
+    "    if b_sq < 1e-18"
+    "        dipole_raw = zeros(3, 1);"
+    "    else"
+    "        dipole_raw = (desat_gain / b_sq) * cross(wheel_momentum_nms, field_body_t);"
+    "    end"
+    "    dipole_cmd_am2 = zeros(3, 1);"
+    "    for idx = 1:3"
+    "        dipole_cmd_am2(idx) = max(min(dipole_raw(idx), dipole_limit_am2), -dipole_limit_am2);"
+    "    end"
+    "    magnetic_torque_nm = cross(dipole_cmd_am2, field_body_t);"
+    "end"
+], newline));
 
-% Logger
-add_line(modelName, 'Norm/1', 'Q_Log/1');
+add_block('simulink/User-Defined Functions/MATLAB Function', [model_name '/Reaction_Wheel_Nadir_Controller']);
+blk_rw = sf.find('Path', [model_name '/Reaction_Wheel_Nadir_Controller'], '-isa', 'Stateflow.EMChart');
+blk_rw.Script = char(join([
+    "function [wheel_torque_nm, pointing_error_deg] = fcn(quaternion_unit, angular_rate_rad_s, wheel_speed_rad_s, time_s, mean_motion_rad_s, kp_gain, kd_gain, wheel_torque_limit_nm, use_relative_damping, inertia_body, inertia_wheel)"
+    "    quaternion_unit = quaternion_unit(:);"
+    "    angular_rate_rad_s = angular_rate_rad_s(:);"
+    "    wheel_speed_rad_s = wheel_speed_rad_s(:);"
+    "    pitch_angle_rad = mean_motion_rad_s * time_s;"
+    "    q_target = [cos(0.5 * pitch_angle_rad); 0; sin(0.5 * pitch_angle_rad); 0];"
+    "    qt_c = [q_target(1); -q_target(2); -q_target(3); -q_target(4)];"
+    "    q_err = [qt_c(1)*quaternion_unit(1) - qt_c(2)*quaternion_unit(2) - qt_c(3)*quaternion_unit(3) - qt_c(4)*quaternion_unit(4);"
+    "             qt_c(1)*quaternion_unit(2) + qt_c(2)*quaternion_unit(1) + qt_c(3)*quaternion_unit(4) - qt_c(4)*quaternion_unit(3);"
+    "             qt_c(1)*quaternion_unit(3) - qt_c(2)*quaternion_unit(4) + qt_c(3)*quaternion_unit(1) + qt_c(4)*quaternion_unit(2);"
+    "             qt_c(1)*quaternion_unit(4) + qt_c(2)*quaternion_unit(3) - qt_c(3)*quaternion_unit(2) + qt_c(4)*quaternion_unit(1)];"
+    "    if q_err(1) < 0"
+    "        q_err = -q_err;"
+    "    end"
+    "    pointing_error_deg = 2 * acosd(min(1, max(-1, q_err(1))));"
+    "    q0 = q_err(1); q1 = q_err(2); q2 = q_err(3); q3 = q_err(4);"
+    "    dcm_body_from_target = [1 - 2*(q2^2 + q3^2), 2*(q1*q2 + q0*q3), 2*(q1*q3 - q0*q2); 2*(q1*q2 - q0*q3), 1 - 2*(q1^2 + q3^2), 2*(q2*q3 + q0*q1); 2*(q1*q3 + q0*q2), 2*(q2*q3 - q0*q1), 1 - 2*(q1^2 + q2^2)];"
+    "    w_target_body = dcm_body_from_target * [0; mean_motion_rad_s; 0];"
+    "    if use_relative_damping > 0.5"
+    "        w_error = angular_rate_rad_s - w_target_body;"
+    "        gyro_ff = cross(angular_rate_rad_s, inertia_body * angular_rate_rad_s + inertia_wheel * wheel_speed_rad_s);"
+    "    else"
+    "        w_error = angular_rate_rad_s;"
+    "        gyro_ff = zeros(3, 1);"
+    "    end"
+    "    body_torque_cmd = -kp_gain * q_err(2:4) - kd_gain * w_error + gyro_ff;"
+    "    wheel_torque_raw = -body_torque_cmd;"
+    "    wheel_torque_nm = zeros(3, 1);"
+    "    for idx = 1:3"
+    "        wheel_torque_nm(idx) = max(min(wheel_torque_raw(idx), wheel_torque_limit_nm), -wheel_torque_limit_nm);"
+    "    end"
+    "end"
+], newline));
 
-%% 6. RUN
-Simulink.BlockDiagram.arrangeSystem(modelName);
-save_system(modelName);
-fprintf('SUCCESS: Nadir Pointing Model Built.\n');
-fprintf('Running simulation for 5000 seconds...\n');
+add_block('simulink/User-Defined Functions/MATLAB Function', [model_name '/Spacecraft_Wheel_Dynamics']);
+blk_dyn = sf.find('Path', [model_name '/Spacecraft_Wheel_Dynamics'], '-isa', 'Stateflow.EMChart');
+blk_dyn.Script = char(join([
+    "function [quaternion_dot, angular_accel_rad_s2, wheel_accel_rad_s2] = fcn(quaternion_unit, angular_rate_rad_s, wheel_speed_rad_s, wheel_torque_nm, magnetic_torque_nm, inertia_body, inertia_body_inv, inertia_wheel, inertia_wheel_inv)"
+    "    quaternion_unit = quaternion_unit(:);"
+    "    angular_rate_rad_s = angular_rate_rad_s(:);"
+    "    wheel_speed_rad_s = wheel_speed_rad_s(:);"
+    "    wheel_torque_nm = wheel_torque_nm(:);"
+    "    magnetic_torque_nm = magnetic_torque_nm(:);"
+    "    q0 = quaternion_unit(1); q1 = quaternion_unit(2); q2 = quaternion_unit(3); q3 = quaternion_unit(4);"
+    "    wx = angular_rate_rad_s(1); wy = angular_rate_rad_s(2); wz = angular_rate_rad_s(3);"
+    "    quaternion_dot = 0.5 * [-q1*wx - q2*wy - q3*wz; q0*wx - q3*wy + q2*wz; q3*wx + q0*wy - q1*wz; -q2*wx + q1*wy + q0*wz];"
+    "    total_momentum = inertia_body * angular_rate_rad_s + inertia_wheel * wheel_speed_rad_s;"
+    "    angular_accel_rad_s2 = inertia_body_inv * (-wheel_torque_nm + magnetic_torque_nm - cross(angular_rate_rad_s, total_momentum));"
+    "    wheel_accel_rad_s2 = inertia_wheel_inv * wheel_torque_nm;"
+    "end"
+], newline));
 
-% Run Simulation
-simOut = sim(modelName);
+add_block('simulink/Continuous/Integrator', [model_name '/Quaternion_Integrator']);
+set_param([model_name '/Quaternion_Integrator'], 'InitialCondition', 'nadir_initial_quaternion');
+add_block('simulink/Continuous/Integrator', [model_name '/Angular_Rate_Integrator']);
+set_param([model_name '/Angular_Rate_Integrator'], 'InitialCondition', 'nadir_initial_rates_rad_s');
+add_block('simulink/Continuous/Integrator', [model_name '/Wheel_Speed_Integrator']);
+set_param([model_name '/Wheel_Speed_Integrator'], 'InitialCondition', 'nadir_initial_wheel_speed_rad_s');
+add_block('simulink/Sources/Clock', [model_name '/Simulation_Time_s']);
 
-fprintf('DONE. Now run the Animation Script!\n');
+const_specs = {
+    'Field_Mag_T', 'nadir_field_mag_t';
+    'Mean_Motion_rad_s', 'nadir_mean_motion_rad_s';
+    'Inertia_Body_kg_m2', 'nadir_inertia_body';
+    'Inertia_Body_Inv', 'nadir_inertia_body_inv';
+    'Inertia_Wheel_kg_m2', 'nadir_inertia_wheel';
+    'Inertia_Wheel_Inv', 'nadir_inertia_wheel_inv';
+    'Kp_Gain', 'nadir_kp_gain';
+    'Kd_Gain', 'nadir_kd_gain';
+    'Wheel_Torque_Limit_Nm', 'nadir_wheel_torque_limit_nm';
+    'Desat_Gain', 'nadir_desat_gain';
+    'Dipole_Limit_Am2', 'nadir_dipole_limit_am2';
+    'Use_Relative_Damping', 'nadir_use_relative_damping'
+};
+for idx = 1:size(const_specs, 1)
+    add_block('simulink/Sources/Constant', [model_name '/' const_specs{idx, 1}]);
+    set_param([model_name '/' const_specs{idx, 1}], 'Value', const_specs{idx, 2});
+end
+
+log_specs = {
+    'Log_Quaternion', 'Q_Log';
+    'Log_Angular_Rate', 'W_Log';
+    'Log_Wheel_Speed', 'Om_Log';
+    'Log_Pointing_Error_Deg', 'Err_Deg_Log'
+};
+for idx = 1:size(log_specs, 1)
+    add_block('simulink/Sinks/To Workspace', [model_name '/' log_specs{idx, 1}]);
+    set_param([model_name '/' log_specs{idx, 1}], 'VariableName', log_specs{idx, 2}, 'SaveFormat', 'Array', 'SampleTime', '-1');
+end
+
+set_sf_sizes(blk_norm, {'quaternion_raw', 'quaternion_unit'}, {'[4 1]', '[4 1]'});
+set_sf_sizes(blk_env, {'quaternion_unit', 'time_s', 'field_mag_t', 'mean_motion_rad_s', 'field_body_t'}, {'[4 1]', '[1 1]', '[1 1]', '[1 1]', '[3 1]'});
+set_sf_sizes(blk_mag, {'field_body_t', 'wheel_speed_rad_s', 'inertia_wheel', 'desat_gain', 'dipole_limit_am2', 'magnetic_torque_nm', 'dipole_cmd_am2'}, {'[3 1]', '[3 1]', '[3 3]', '[1 1]', '[1 1]', '[3 1]', '[3 1]'});
+set_sf_sizes(blk_rw, {'quaternion_unit', 'angular_rate_rad_s', 'wheel_speed_rad_s', 'time_s', 'mean_motion_rad_s', 'kp_gain', 'kd_gain', 'wheel_torque_limit_nm', 'use_relative_damping', 'inertia_body', 'inertia_wheel', 'wheel_torque_nm', 'pointing_error_deg'}, {'[4 1]', '[3 1]', '[3 1]', '[1 1]', '[1 1]', '[1 1]', '[1 1]', '[1 1]', '[1 1]', '[3 3]', '[3 3]', '[3 1]', '[1 1]'});
+set_sf_sizes(blk_dyn, {'quaternion_unit', 'angular_rate_rad_s', 'wheel_speed_rad_s', 'wheel_torque_nm', 'magnetic_torque_nm', 'inertia_body', 'inertia_body_inv', 'inertia_wheel', 'inertia_wheel_inv', 'quaternion_dot', 'angular_accel_rad_s2', 'wheel_accel_rad_s2'}, {'[4 1]', '[3 1]', '[3 1]', '[3 1]', '[3 1]', '[3 3]', '[3 3]', '[3 3]', '[3 3]', '[4 1]', '[3 1]', '[3 1]'});
+
+add_line(model_name, 'Quaternion_Integrator/1', 'Quaternion_Normalizer/1');
+add_line(model_name, 'Quaternion_Normalizer/1', 'Orbital_Magnetic_Field/1');
+add_line(model_name, 'Simulation_Time_s/1', 'Orbital_Magnetic_Field/2');
+add_line(model_name, 'Field_Mag_T/1', 'Orbital_Magnetic_Field/3');
+add_line(model_name, 'Mean_Motion_rad_s/1', 'Orbital_Magnetic_Field/4');
+
+add_line(model_name, 'Quaternion_Normalizer/1', 'Reaction_Wheel_Nadir_Controller/1');
+add_line(model_name, 'Angular_Rate_Integrator/1', 'Reaction_Wheel_Nadir_Controller/2');
+add_line(model_name, 'Wheel_Speed_Integrator/1', 'Reaction_Wheel_Nadir_Controller/3');
+add_line(model_name, 'Simulation_Time_s/1', 'Reaction_Wheel_Nadir_Controller/4');
+add_line(model_name, 'Mean_Motion_rad_s/1', 'Reaction_Wheel_Nadir_Controller/5');
+add_line(model_name, 'Kp_Gain/1', 'Reaction_Wheel_Nadir_Controller/6');
+add_line(model_name, 'Kd_Gain/1', 'Reaction_Wheel_Nadir_Controller/7');
+add_line(model_name, 'Wheel_Torque_Limit_Nm/1', 'Reaction_Wheel_Nadir_Controller/8');
+add_line(model_name, 'Use_Relative_Damping/1', 'Reaction_Wheel_Nadir_Controller/9');
+add_line(model_name, 'Inertia_Body_kg_m2/1', 'Reaction_Wheel_Nadir_Controller/10');
+add_line(model_name, 'Inertia_Wheel_kg_m2/1', 'Reaction_Wheel_Nadir_Controller/11');
+
+add_line(model_name, 'Orbital_Magnetic_Field/1', 'Magnetic_Wheel_Desaturation/1');
+add_line(model_name, 'Wheel_Speed_Integrator/1', 'Magnetic_Wheel_Desaturation/2');
+add_line(model_name, 'Inertia_Wheel_kg_m2/1', 'Magnetic_Wheel_Desaturation/3');
+add_line(model_name, 'Desat_Gain/1', 'Magnetic_Wheel_Desaturation/4');
+add_line(model_name, 'Dipole_Limit_Am2/1', 'Magnetic_Wheel_Desaturation/5');
+
+add_line(model_name, 'Quaternion_Normalizer/1', 'Spacecraft_Wheel_Dynamics/1');
+add_line(model_name, 'Angular_Rate_Integrator/1', 'Spacecraft_Wheel_Dynamics/2');
+add_line(model_name, 'Wheel_Speed_Integrator/1', 'Spacecraft_Wheel_Dynamics/3');
+add_line(model_name, 'Reaction_Wheel_Nadir_Controller/1', 'Spacecraft_Wheel_Dynamics/4');
+add_line(model_name, 'Magnetic_Wheel_Desaturation/1', 'Spacecraft_Wheel_Dynamics/5');
+add_line(model_name, 'Inertia_Body_kg_m2/1', 'Spacecraft_Wheel_Dynamics/6');
+add_line(model_name, 'Inertia_Body_Inv/1', 'Spacecraft_Wheel_Dynamics/7');
+add_line(model_name, 'Inertia_Wheel_kg_m2/1', 'Spacecraft_Wheel_Dynamics/8');
+add_line(model_name, 'Inertia_Wheel_Inv/1', 'Spacecraft_Wheel_Dynamics/9');
+
+add_line(model_name, 'Spacecraft_Wheel_Dynamics/1', 'Quaternion_Integrator/1');
+add_line(model_name, 'Spacecraft_Wheel_Dynamics/2', 'Angular_Rate_Integrator/1');
+add_line(model_name, 'Spacecraft_Wheel_Dynamics/3', 'Wheel_Speed_Integrator/1');
+
+add_line(model_name, 'Quaternion_Normalizer/1', 'Log_Quaternion/1');
+add_line(model_name, 'Angular_Rate_Integrator/1', 'Log_Angular_Rate/1');
+add_line(model_name, 'Wheel_Speed_Integrator/1', 'Log_Wheel_Speed/1');
+add_line(model_name, 'Reaction_Wheel_Nadir_Controller/2', 'Log_Pointing_Error_Deg/1');
+
+Simulink.BlockDiagram.arrangeSystem(model_name);
+save_system(model_name, fullfile(models_dir, [model_name '.slx']));
+sim_out = sim(model_name);
+close_system(model_name, 0);
+end
+
+function val = get_opt(s, field_name, default_val)
+if isfield(s, field_name)
+    val = s.(field_name);
+else
+    val = default_val;
+end
+end
+
+function set_sf_sizes(chart_obj, names, sizes)
+for idx = 1:numel(names)
+    d = chart_obj.find('-isa', 'Stateflow.Data', 'Name', names{idx});
+    if ~isempty(d)
+        d.Props.Array.Size = sizes{idx};
+    end
+end
+end

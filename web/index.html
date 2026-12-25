@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1U CubeSat ADCS 3D Simulation Viewer</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  background: #070b14;
+  color: #e2e8f0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  overflow: hidden;
+  user-select: none;
+}
+#app {
+  display: grid;
+  grid-template-columns: 1fr 360px;
+  grid-template-rows: 52px 1fr 62px;
+  height: 100vh;
+  width: 100vw;
+}
+#topbar {
+  grid-column: 1 / 3;
+  background: #0d1424;
+  border-bottom: 1px solid #1e293b;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px;
+  gap: 12px;
+}
+#topbar h1 {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  color: #f8fafc;
+  white-space: nowrap;
+}
+.tabs {
+  display: flex;
+  gap: 6px;
+}
+.tab-btn, .ctrl-btn, select {
+  background: #162033;
+  color: #cbd5e1;
+  border: 1px solid #2b3a55;
+  border-radius: 6px;
+  padding: 6px 11px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.tab-btn:hover, .ctrl-btn:hover { background: #1e2d47; color: #fff; }
+.tab-btn.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; font-weight: 600; }
+.ctrl-btn.active { background: #0f766e; border-color: #14b8a6; color: #fff; }
+#viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #04070f;
+}
+#canvas-container { width: 100%; height: 100%; }
+#hud-overlay {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  background: rgba(10, 17, 32, 0.84);
+  border: 1px solid #23334f;
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  pointer-events: none;
+  max-width: 420px;
+}
+#hud-scene-title { font-weight: 600; color: #93c5fd; font-size: 13px; margin-bottom: 4px; }
+#hud-legend {
+  position: absolute;
+  bottom: 12px;
+  left: 12px;
+  background: rgba(10, 17, 32, 0.84);
+  border: 1px solid #23334f;
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 11px;
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  pointer-events: none;
+}
+.leg-item { display: flex; align-items: center; gap: 5px; }
+.leg-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+#side-labels {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: flex;
+  gap: 10px;
+  pointer-events: none;
+}
+.badge {
+  padding: 4px 10px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  background: #1e293b;
+  border: 1px solid #334155;
+}
+.badge.mode-1 { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
+.badge.mode-2 { background: #14532d; border-color: #22c55e; color: #bbf7d0; }
+.badge.mode-3 { background: #78350f; border-color: #f59e0b; color: #fde68a; }
+.badge.eclipse { background: #1e1b4b; border-color: #818cf8; color: #c7d2fe; }
+#sidebar {
+  background: #0b1220;
+  border-left: 1px solid #1e293b;
+  padding: 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.panel {
+  background: #111b2e;
+  border: 1px solid #1e2d47;
+  border-radius: 8px;
+  padding: 10px;
+}
+.panel h2 {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.7px;
+  color: #94a3b8;
+  margin-bottom: 8px;
+}
+.kv-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.kv {
+  background: #0b1322;
+  border: 1px solid #1c2a42;
+  border-radius: 5px;
+  padding: 6px 8px;
+}
+.kv-label { font-size: 10px; color: #94a3b8; }
+.kv-val { font-size: 13px; font-weight: 600; color: #f1f5f9; font-variant-numeric: tabular-nums; }
+.row-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.plot-canvas {
+  width: 100%;
+  height: 112px;
+  background: #070d19;
+  border: 1px solid #1d2b44;
+  border-radius: 6px;
+  display: block;
+}
+#bottombar {
+  grid-column: 1 / 3;
+  background: #0d1424;
+  border-top: 1px solid #1e293b;
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  gap: 12px;
+}
+#scrubber {
+  flex: 1;
+  accent-color: #3b82f6;
+  cursor: pointer;
+}
+#time-readout {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #cbd5e1;
+  min-width: 175px;
+  text-align: right;
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="topbar">
+    <h1>1U CubeSat ADCS Simulation Viewer</h1>
+    <div class="tabs">
+      <button class="tab-btn active" data-scene="scene1">Scene 1: Original vs Fixed</button>
+      <button class="tab-btn" data-scene="scene2">Scene 2: Full 1U Mission</button>
+      <button class="tab-btn" data-scene="scene3">Scene 3: Part 3 Sharp 4/3</button>
+    </div>
+    <div class="row-controls">
+      <select id="submode-select"></select>
+      <select id="camera-select">
+        <option value="closeup">Camera: CubeSat Close-Up</option>
+        <option value="orbit">Camera: Earth &amp; Orbit</option>
+        <option value="chase">Camera: Orbit Chase</option>
+      </select>
+      <button id="cutaway-btn" class="ctrl-btn active">Cutaway: ON</button>
+    </div>
+  </div>
+
+  <div id="viewport">
+    <div id="canvas-container"></div>
+    <div id="hud-overlay">
+      <div id="hud-scene-title">Scene 1</div>
+      <div id="hud-scene-desc">Drag to orbit, scroll to zoom. Driven strictly by saved MATLAB simulation output.</div>
+    </div>
+    <div id="side-labels">
+      <span id="badge-mode" class="badge mode-1">DETUMBLE</span>
+      <span id="badge-eclipse" class="badge" style="display:none;">ECLIPSE</span>
+    </div>
+    <div id="hud-legend">
+      <span class="leg-item"><span class="leg-dot" style="background:#38bdf8;"></span>B field</span>
+      <span class="leg-item"><span class="leg-dot" style="background:#fb923c;"></span>Dipole m</span>
+      <span class="leg-item"><span class="leg-dot" style="background:#e879f9;"></span>Torque tau</span>
+      <span class="leg-item"><span class="leg-dot" style="background:#4ade80;"></span>Ang. Momentum H</span>
+      <span class="leg-item"><span class="leg-dot" style="background:#facc15;"></span>Sun</span>
+    </div>
+  </div>
+
+  <div id="sidebar">
+    <div class="panel">
+      <h2>Live Telemetry</h2>
+      <div class="kv-grid">
+        <div class="kv"><div class="kv-label">Sim Time</div><div class="kv-val" id="val-time">0.0 min</div></div>
+        <div class="kv"><div class="kv-label">Playback</div><div class="kv-val" id="val-speed">Auto (2x)</div></div>
+        <div class="kv"><div class="kv-label" id="lbl-m1">Rate |w|</div><div class="kv-val" id="val-m1">0.00 deg/s</div></div>
+        <div class="kv"><div class="kv-label" id="lbl-m2">Comparison / Err</div><div class="kv-val" id="val-m2">0.00</div></div>
+        <div class="kv"><div class="kv-label" id="lbl-m3">Magnetic |B|</div><div class="kv-val" id="val-m3">0.0 uT</div></div>
+        <div class="kv"><div class="kv-label" id="lbl-m4">Wheel / Mode</div><div class="kv-val" id="val-m4">0 RPM</div></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 id="plot1-title">Body Angular Rate (deg/s)</h2>
+      <canvas id="plot1" class="plot-canvas" width="320" height="112"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2 id="plot2-title">Pointing Error / Comparison</h2>
+      <canvas id="plot2" class="plot-canvas" width="320" height="112"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2 id="plot3-title">Wheel Speeds / Mode Timeline</h2>
+      <canvas id="plot3" class="plot-canvas" width="320" height="112"></canvas>
+    </div>
+  </div>
+
+  <div id="bottombar">
+    <button id="play-btn" class="ctrl-btn active">Pause</button>
+    <button id="reset-btn" class="ctrl-btn">Reset</button>
+    <select id="speed-select">
+      <option value="auto" selected>Auto-Paced (Smooth)</option>
+      <option value="1">1x real-time</option>
+      <option value="2">2x</option>
+      <option value="10">10x</option>
+      <option value="60">60x</option>
+      <option value="180">180x</option>
+    </select>
+    <input id="scrubber" type="range" min="0" max="1000" value="0">
+    <div id="time-readout">t = 0.0 s (0.0 min)</div>
+  </div>
+</div>
+
+<script src="./vendor/three.min.js"></script>
+<script src="./earth_textures.js"></script>
+<script src="./animation_data.js"></script>
+<script src="./viewer.js"></script>
+</body>
+</html>

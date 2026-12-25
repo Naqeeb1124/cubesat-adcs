@@ -1,0 +1,285 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=0.95in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{float}
+
+\title{\textbf{1U CubeSat Attitude Determination and Control System: Bug Analysis, Realistic Simulation, and Optimal Magnetic Detumbling}}
+\author{Abdelrahman Alnaqeeb}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report documents the mathematical audit, physics repair, realistic 1U CubeSat subsystem modeling, and research-level magnetic control analysis for the \texttt{cubesat-adcs} MATLAB and Simulink repository. Auditing the initial repository revealed four concrete defects: a fixed inertial magnetic field in the detumbling model, an excessive B-cross gain ($k = 4\times 10^5$) causing adiabatic freezing, absolute-rate damping in the nadir controller producing a $2.0169^\circ$ steady offset, and a sign inversion in the original magnetic momentum-dumping block. We derive each failure step by step, reproduce every defect numerically, fix all models, and build a configurable realistic 1U CubeSat simulator with $J_2$ orbital dynamics, IGRF-13, eclipse geometry, environmental disturbances, datasheet actuators and sensors with strict magnetorquer blanking, a 6-state multiplicative extended Kalman filter (MEKF), and a Stateflow mode manager. Across 200 randomized Monte Carlo runs, 200 of 200 succeed with a median detumbling time of 55.4 min, median nadir error of $0.60^\circ$ ($0.091^\circ$ as estimated on board), and minimum reaction wheel speed margin of 90.5\%. Finally, we establish the exact sharp exponential decay rate $\Lambda^*(\kappa)$ for magnetic detumbling under a speed-bounded 3D field, prove a discontinuous phase transition at $\kappa = 2W$ yielding the universal constant $C^* = 4/3$, benchmark five detumbling laws against CasADi/IPOPT minimum-time bounds, and verify magnetic-only nadir pointing via periodic LQR, CasADi/qpOASES MPC, and Floquet multipliers.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Part 1: Diagnosing and Fixing the Original Models}
+
+\subsection{Rigid-Body Attitude Dynamics}
+Let $R(t) \in \mathrm{SO}(3)$ denote the rotation matrix from body coordinates to Earth-Centered Inertial (ECI) coordinates, parameterized by a unit quaternion $q = [q_0, q_1, q_2, q_3]^T$ ($q_0$ scalar). With body angular velocity $\omega \in \mathbb{R}^3$, inertia tensor $J = J^T \succ 0$, reaction wheel inertia $J_w$, wheel angular velocity $\Omega \in \mathbb{R}^3$, reaction wheel motor torque $\tau_w \in \mathbb{R}^3$ applied to the wheels, magnetic dipole $m \in \mathbb{R}^3$, body-frame magnetic field $B_b = R^T B_I$, and disturbance torque $\tau_d$, the rotational equations are
+\begin{align}
+\dot{q} &= \frac{1}{2} \begin{bmatrix} 0 & -\omega_x & -\omega_y & -\omega_z \\ \omega_x & 0 & \omega_z & -\omega_y \\ \omega_y & -\omega_z & 0 & \omega_x \\ \omega_z & \omega_y & -\omega_x & 0 \end{bmatrix} q, \\
+J\dot{\omega} + \omega \times (J\omega + J_w \Omega) &= -\tau_w + m \times B_b + \tau_d, \\
+J_w \dot{\Omega} &= \tau_w.
+\end{align}
+When no external torque acts ($m \times B_b + \tau_d = 0$), total inertial angular momentum $H_I = R(J\omega + J_w\Omega)$ satisfies
+\begin{equation}
+\dot{H}_I = R\big(J\dot{\omega} + J_w\dot{\Omega} + \omega \times (J\omega + J_w\Omega)\big) = R(-\tau_w + \tau_w) = 0.
+\end{equation}
+For the torque-free reaction wheel model (\texttt{CubeSat\_RWA\_Simple.slx}), numerical simulation yields a relative drift $\|H_I(T) - H_I(0)\| / \|H_I(0)\| = 1.199 \times 10^{-11}$, confirming momentum conservation.
+
+\subsection{Mistake 1: Fixed Inertial Magnetic Field in Detumbling}
+The original detumbling builder (\texttt{build\_bdot\_detumble.m}) held the inertial magnetic field constant at $B_I(t) \equiv B_0 = [2\times 10^{-5},\, 0,\, 4\times 10^{-5}]^T\,\mathrm{T}$ and simulated for 1000 s rather than 90 min, while the old documentation claimed detumbling finished in 90 min.
+
+Set $b_0 := B_0 / \|B_0\| = [1/\sqrt{5},\, 0,\, 2/\sqrt{5}]^T$. With no wheels or disturbances, inertial angular momentum is $H_I = R J\omega$ and satisfies $\dot{H}_I = R(m \times B_b) = (Rm) \times B_0$. Projecting $\dot{H}_I$ onto $b_0$ gives
+\begin{equation}
+\frac{d}{dt}(b_0^T H_I) = b_0^T \big((Rm) \times B_0\big) = \|B_0\|\, b_0^T\big((Rm) \times b_0\big) = 0,
+\end{equation}
+because $(Rm) \times b_0$ is strictly orthogonal to $b_0$. Therefore $b_0^T H_I(t) \equiv b_0^T H_I(0)$ is an exact invariant for every control law $m(t)$.
+
+For the original isotropic spacecraft $J = 0.002 I\,\mathrm{kg\cdot m^2}$, initial attitude $q(0) = [1,0,0,0]^T$ ($R(0) = I$), and initial rate $\omega(0) = [0.5, -0.5, 0.2]^T\,\mathrm{rad/s}$ ($\|\omega(0)\| = \sqrt{0.54} = 0.734847\,\mathrm{rad/s} = 42.104^\circ/\mathrm{s}$), the conserved spin rate along $b_0$ is
+\begin{equation}
+|\omega(0) \cdot b_0| = \left|\frac{0.5(1) + (-0.5)(0) + 0.2(2)}{\sqrt{1^2 + 0^2 + 2^2}}\right| = \frac{0.9}{\sqrt{5}} = 0.402492\,\mathrm{rad/s} = 23.061^\circ/\mathrm{s}.
+\end{equation}
+Reproducing the original model gives $\|\omega(0)\| = 0.734847\,\mathrm{rad/s}$ and $\|\omega(1000\,\mathrm{s})\| = 0.402492\,\mathrm{rad/s}$, matching the analytic limit to all six digits. The perpendicular spin component dies in seconds, and the remaining $23.06^\circ/\mathrm{s}$ spin along $B_0$ never decays.
+
+\subsection{Mistake 2: Excessive B-Cross Gain ($k = 4\times 10^5$) Causes Freezing}
+Replacing the constant field with a rotating tilted-dipole geomagnetic field ($11.5^\circ$ dipole tilt, Earth rotation $\omega_E = 7.2921159\times 10^{-5}\,\mathrm{rad/s}$, dipole moment $7.94\times 10^{15}\,\mathrm{T\cdot m^3}$, 500 km altitude) does not by itself fix detumbling. With the original gain $k = 4\times 10^5$ in $m = -k(B_b \times \omega)$, the normalized damping rate is $\kappa = k\|B\|^2 / J \approx (4\times 10^5)(3.2\times 10^{-5})^2 / 0.002 = 0.205\,\mathrm{s}^{-1}$, roughly $185\times$ the orbital mean motion $n = 1.1068\times 10^{-3}\,\mathrm{rad/s}$.
+
+As proved in Section~3 (Theorem~3), large gain drives the transverse momentum component to zero immediately, pinning $H_I(t)$ inside a narrow cone around $b(t)$. Once locked to $b(t)$, angular momentum decays only at the $O(1/\kappa)$ adiabatic rate $\lambda \approx \overline{\|\dot{b}\|^2}/\kappa$. At $k = 4\times 10^5$, the 500 km spacecraft requires more than 12 hours to reach $1^\circ/\mathrm{s}$.
+
+Following Avanzini and Giulietti (2012, Section~III.E, Eq.~30), the theoretical B-cross gain in these units ($m = -k(B_b \times \omega)$ with $k = k_\omega / \|B\|_{\mathrm{rms}}^2$) is
+\begin{equation}
+k_{\mathrm{AG}} = \frac{2 n (1 + \sin i_m) J_{\min}}{\|B\|_{\mathrm{rms}}^2},
+\end{equation}
+where $i_m$ is orbital inclination relative to the geomagnetic equator. Avanzini and Giulietti (2012) derived this gain via an order-of-magnitude norm balance (Eqs.~22--29) and verified it numerically across 1000 Monte Carlo runs, while noting in Remark~3 (Case~A*) that a fixed inertial field stalls convergence to pure spin along $B$. For $i = 51.6^\circ$, $J = 0.002 I$, and $\|B\|_{\mathrm{rms}} \approx 3.45\times 10^{-5}\,\mathrm{T}$, this gives $k_{\mathrm{AG}} \approx 6.64\times 10^3$. Table~\ref{tab:p1_dipole} reports our worst-of-8-starts verification across seven inclination/gain pairs, reproducing the stall at $k = 4\times 10^5$ and sub-90-minute convergence at $k \in [4\times 10^3, 10^4]$ for $51.6^\circ$ and $97.4^\circ$. On the Simulink model \texttt{CubeSat\_Bdot\_Detumble.slx} at $51.6^\circ$ with $k_{\mathrm{AG}}$, angular rate drops below $1^\circ/\mathrm{s}$ in 49.3 min and reaches $0.1038^\circ/\mathrm{s}$ at 90 min (Figure~\ref{fig:p1_detumble}).
+
+\begin{table}[H]
+\centering
+\caption{Part 1 tilted-dipole detumbling verification (500 km, $J = 0.002 I$, $m_{\max} = 0.2\,\mathrm{A\cdot m^2}$, $\omega_0 = [0.5,-0.5,0.2]^T\,\mathrm{rad/s}$, worst of 8 attitude and orbit starts).}
+\label{tab:p1_dipole}
+\begin{tabular}{rrrr}
+\toprule
+Inclination (deg) & Gain $k$ & Rate at 90 min (deg/s) & Time to $<1$ deg/s (min) \\
+\midrule
+51.6 & $4\times 10^5$ & 30.99 & $>720$ \\
+51.6 & $1\times 10^4$ & 0.31 & 62.0 \\
+51.6 & $6\times 10^3$ & 0.22 & 67.8 \\
+97.4 & $4\times 10^5$ & 20.88 & $>720$ \\
+97.4 & $1\times 10^4$ & 0.37 & 62.4 \\
+97.4 & $4\times 10^3$ & 0.48 & 80.1 \\
+30.0 & $6\times 10^3$ & 4.63 & 172.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig01_part1_detumble_bugs.pdf}
+\caption{Part 1 detumbling diagnosis and repair. Left: original fixed-field invariant ($23.06^\circ/\mathrm{s}$), tilted-dipole high-gain freezing ($k = 4\times 10^5$), and tuned Avanzini-Giulietti law ($k = 6638$). Right: 7-case worst-of-8 tilted-dipole verification.}
+\label{fig:p1_detumble}
+\end{figure}
+
+\subsection{Mistakes 3 and 4: Nadir Constant Offset and Inverted Desaturation Sign}
+Consider tracking a nadir-pointing target frame rotating steadily at the orbital pitch rate $\omega_{\mathrm{target}} = [0, n, 0]^T$ ($n = 1.1\times 10^{-3}\,\mathrm{rad/s}$). Let $q_e = q_{\mathrm{target}}^{-1} \otimes q = [q_{e0}, q_{ev}^T]^T$ be the attitude error quaternion ($q_{e0} \ge 0$), representing a rotation by angle $\theta$ about unit axis $\hat{e}$ so that $q_{ev} = \hat{e}\sin(\theta/2)$.
+
+The original nadir controller damped the absolute body rate $\omega$ instead of the relative rate $\omega_e = \omega - R_{b \leftarrow t}\omega_{\mathrm{target}}$:
+\begin{equation}
+\tau_{\mathrm{body}} = -K_p q_{ev} - K_d \omega.
+\end{equation}
+In steady state, the spacecraft tracks the rotating nadir frame at constant body rate $\omega = [0, n, 0]^T$ and zero net torque $\tau_{\mathrm{body}} = 0$. Setting the pitch component to zero gives
+\begin{equation}
+-K_p \sin\!\left(\frac{\theta_{\mathrm{ss}}}{2}\right) - K_d n = 0 \implies \left|\theta_{\mathrm{ss}}\right| = 2\arcsin\!\left(\frac{K_d n}{K_p}\right).
+\end{equation}
+Substituting $K_p = 5\times 10^{-4}\,\mathrm{N\cdot m}$, $K_d = 8\times 10^{-3}\,\mathrm{N\cdot m\cdot s/rad}$, and $n = 1.1\times 10^{-3}\,\mathrm{rad/s}$ yields
+\begin{equation}
+|\theta_{\mathrm{ss}}| = 2\arcsin\!\left(\frac{8\times 10^{-3} \times 1.1\times 10^{-3}}{5\times 10^{-4}}\right) = 2\arcsin(0.0176) = 2.0169^\circ.
+\end{equation}
+Inspection of the original \texttt{build\_adcs\_nadir.m} also uncovered a fourth defect: its \texttt{Mag\_Control} block commanded $m = -K(H_{\mathrm{tot}} \times B_b)$, which has two errors. First, crossing $m$ with $B_b$ yields
+\begin{align}
+\tau_{\mathrm{mag}} = m \times B_b &= -K(H \times B_b) \times B_b \nonumber\\
+&= +K\big(\|B_b\|^2 H - (H\cdot B_b)B_b\big) = +K\|B_b\|^2 (I - \hat{B}_b\hat{B}_b^T)H,
+\end{align}
+which has a \emph{positive} sign and acts as unstable positive feedback pumping wheel speed upward rather than dumping momentum. Second, passing total momentum $H_{\mathrm{tot}} = J\omega + J_w\Omega$ fought the steady orbital pitch momentum $J\omega_{\mathrm{target}}$.
+
+The corrected nadir and wheel-unloading laws damp the relative angular rate, include full gyroscopic feedforward, and apply the correct dissipative sign strictly to reaction wheel momentum $H_w = J_w\Omega$:
+\begin{align}
+\omega_e &= \omega - R_{b\leftarrow t}\omega_{\mathrm{target}}, \\
+\tau_{\mathrm{body}} &= -K_p q_{ev} - K_d \omega_e + \omega \times (J\omega + J_w\Omega), \qquad \tau_w = -\tau_{\mathrm{body}}, \\
+m_{\mathrm{desat}} &= +\frac{k_{\mathrm{desat}}}{\|B_b\|^2}(J_w\Omega \times B_b) \implies \tau_{\mathrm{mag}} = -k_{\mathrm{desat}}(I - \hat{B}_b\hat{B}_b^T)J_w\Omega.
+\end{align}
+In \texttt{CubeSat\_ADCS\_Nadir.slx}, reproducing absolute damping yields $2.0169^\circ$ steady error (exact match to $2.0169^\circ$). Enabling the corrected relative-rate controller reduces steady error to $0.003188^\circ$ (passing the $<0.01^\circ$ gate) while unloading wheel speed norm from $26.93$ to $0.2530\,\mathrm{rad/s}$ (Figure~\ref{fig:p1_nadir}).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig02_part1_nadir_fix.pdf}
+\caption{Part 1 nadir pointing fix. Left: absolute-rate damping leaves a $2.017^\circ$ steady error, whereas relative-rate damping converges to $0.0032^\circ$. Right: corrected magnetic momentum dumping unloads reaction wheel speed smoothly.}
+\label{fig:p1_nadir}
+\end{figure}
+
+\section{Part 2: Realistic 1U CubeSat ADCS Architecture and Verification}
+
+\subsection{Subsystem Models and Hardware Datasheet Traceability}
+The realistic simulator is built programmatically by \texttt{build\_realistic\_adcs.m}, generating \texttt{CubeSat\_ADCS\_Realistic.slx} in \texttt{models/} with seven subsystems (\texttt{Orbit\_And\_Environment}, \texttt{Spacecraft\_Dynamics}, \texttt{Actuators}, \texttt{Sensors}, \texttt{Attitude\_MEKF}, \texttt{Mode\_Manager} in Stateflow, and \texttt{Controllers}), with an \texttt{InitFcn} callback so the model opens and runs cleanly by hand in Simulink. Table~\ref{tab:p2_hw} summarizes all physical and datasheet parameters.
+
+\begin{table}[H]
+\centering
+\caption{Realistic 1U CubeSat hardware and environmental parameters with source traceability.}
+\label{tab:p2_hw}
+\resizebox{\textwidth}{!}{\begin{tabular}{lll}
+\toprule
+Subsystem & Parameter Specification & Source / Datasheet \\
+\midrule
+Orbit & 500 km LEO, $J_2 = 1.08262668\times 10^{-3}$ oblateness & Standard WGS-84 / EGM \\
+Geomagnetic Field & Degree-13 IGRF-13 (epoch 2025.0, $0.0000\,\mathrm{nT}$ vs \texttt{igrfmagm}) & Alken et al. (2021) \\
+1U Inertia Matrix & $J = \begin{bmatrix}2.1 & -0.08 & 0.05 \\ -0.08 & 1.9 & -0.04 \\ 0.05 & -0.04 & 2.4\end{bmatrix}\times 10^{-3}\,\mathrm{kg\cdot m^2}$ & 1U CDS, MOVE-II (2019) \\
+Disturbances & Gravity gradient, $m_{\mathrm{res}} = 1.4\,\mathrm{mA\cdot m^2}$, drag, eclipsed SRP & UWE-4 (2020), Aalto-1 (2021) \\
+Magnetorquers & ISISPACE iMTQ: $m_{\max} = 0.20\,\mathrm{A\cdot m^2}$/axis, 0.2 s/1.0 s blanking & ISISPACE iMTQ datasheet \\
+Reaction Wheels & 3x CubeSpace CW0017: $0.23\,\mathrm{mN\cdot m}$, 8k/10k RPM, friction & CubeSpace CW0017 datasheet \\
+Magnetometer & PNI RM3100: $\sigma_B = 100\,\mathrm{nT}$, post-TWOSTEP $30\,\mathrm{nT}$ bias, 1 Hz & PNI RM3100 datasheet \\
+Gyroscope & Bosch BMI088: ARW $0.014^\circ/\mathrm{s}/\sqrt{\mathrm{Hz}}$, RRW $5\times 10^{-6}\,\mathrm{rad/s}^{3/2}$ & Bosch BMI088 datasheet \\
+Sun Sensors & 6x NanoSSOC-A60: $\sigma_s = 0.17^\circ$, $\pm 60^\circ$ FOV, eclipse blackout & NanoSSOC-A60 datasheet \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Environmental disturbances.} Four physical disturbance torques act on the spacecraft:
+\begin{align}
+\tau_{\mathrm{gg}} &= \frac{3\mu_E}{\|r\|^3} \hat{n}_b \times (J \hat{n}_b), \\
+\tau_{\mathrm{res}} &= m_{\mathrm{res}} \times B_b, \\
+\tau_{\mathrm{drag}} &= (c_p - c_g) \times \left(-\frac{1}{2}\rho(h) C_d A_{\mathrm{proj}} \|v_{\mathrm{rel}}\| v_{\mathrm{rel},b}\right), \\
+\tau_{\mathrm{srp}} &= (1 - \mathbb{I}_{\mathrm{eclipse}}) (c_p - c_g) \times \left(-P_0 C_r A_{\mathrm{proj}} \hat{s}_b\right).
+\end{align}
+
+\textbf{6-State MEKF (Markley, 2003).} The filter propagates attitude quaternion $\hat{q}$ and gyro bias $\hat{\beta}$ using gyro measurements $\tilde{\omega}_g$ with $\hat{\omega} = \tilde{\omega}_g - \hat{\beta}$. The 6-state error vector $\delta x = [\delta\theta^T, \delta\beta^T]^T$ obeys
+\begin{equation}
+\dot{\delta x} = F\delta x + G w, \qquad F = \begin{bmatrix} -[\hat{\omega}]_\times & -I_3 \\ 0 & 0 \end{bmatrix}, \qquad G = \begin{bmatrix} -I_3 & 0 \\ 0 & I_3 \end{bmatrix}.
+\end{equation}
+Magnetometer updates run strictly during the 0.2 s MTQ-off blanking slot so commanded dipole is identically zero during every measurement ($\max\|m_{\mathrm{act}}\|_{\mathrm{mag}} = 0.00\,\mathrm{A\cdot m^2}$). For any unit vector measurement $\tilde{v}_b$ with inertial reference $v_I$ and predicted direction $\hat{v}_b = R(\hat{q})^T v_I$, the sequential Kalman update uses Jacobian $H = \big[[\hat{v}_b]_\times,\; 0_{3\times 3}\big]$ and multiplicative quaternion reset $\hat{q}^+ = \hat{q}^- \otimes [1,\, \frac{1}{2}\delta\theta^T]^T$ followed by normalization. During Earth eclipse, Sun sensor updates drop out and attitude covariance inflates slightly until sunlit acquisition resumes.
+
+\textbf{Stateflow mode manager and slew-rate limiter.} Transitions between \texttt{Detumble} (Mode 1), \texttt{Nadir\_Pointing} (Mode 2), and \texttt{Desaturation} (Mode 3) use hysteresis thresholds: Mode $1 \to 2$ below $1.0^\circ/\mathrm{s}$, Mode $2/3 \to 1$ above $5.0^\circ/\mathrm{s}$, Mode $2 \to 3$ above $4800\,\mathrm{RPM}$ ($60\%$ of 8000 RPM rated speed), and Mode $3 \to 2$ below $2000\,\mathrm{RPM}$. During initial 200-run stress testing, unconstrained nadir acquisition slews exceeded $5^\circ/\mathrm{s}$ and triggered Detumble/Nadir chattering on 42/200 runs. Capping the desired slew rate to $2.5^\circ/\mathrm{s}$ eliminated every mode-chatter failure (0/200 failures).
+
+\subsection{Part 2 Verification Gates and 200-Run Monte Carlo Results}
+All five Part 2 gates passed (Table~\ref{tab:p2_gates}). Figures~\ref{fig:p2_mekf} and \ref{fig:p2_mc} show the nominal 3-hour mission with eclipse MEKF consistency and the 200-run Monte Carlo distributions over randomized initial rates ($15\text{--}60^\circ/\mathrm{s}$), attitudes, inclinations ($45^\circ\text{--}98^\circ$), RAAN, inertia ($\pm 10\%$), residual dipoles ($0.5\text{--}2.0\,\mathrm{mA\cdot m^2}$), and sensor biases.
+
+\begin{table}[H]
+\centering
+\caption{Summary of Part 2 verification gates (all results run in MATLAB R2024b).}
+\label{tab:p2_gates}
+\resizebox{\textwidth}{!}{\begin{tabular}{lll}
+\toprule
+Gate & Measured Result & Status \\
+\midrule
+2A: Ideal match to Part 1 & Part 1 $= 0.1038^\circ/\mathrm{s}$ vs Part 2 $= 0.1078^\circ/\mathrm{s}$ ($\Delta = 0.0040^\circ/\mathrm{s}$) & PASS \\
+2B: Asymmetric torque-free conservation & KE rel. drift $= 2.42\times 10^{-11}$; $\|H_I\|$ rel. drift $= 1.42\times 10^{-9}$ & PASS \\
+2C: MEKF consistency \& MTQ blanking & $100.0\%$ within $\pm 3\sigma$, mean NEES $= 4.91$, $\max\|m\|_{\mathrm{mag}} = 0$ & PASS \\
+2D: Manual Simulink open and run & Clean run after \texttt{clear adcs\_*}, $\max\|m\|_{\mathrm{mag}} = 0$ & PASS \\
+2E: 200-run Monte Carlo (est. attitude) & 0/200 failed; detumble med 55.4 m (P95 75.2 m); est. err med $0.091^\circ$, true err med $0.60^\circ$ & PASS \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig03_part2_mission_mekf.pdf}
+\caption{Nominal realistic 1U mission. Top: angular rate and estimated vs true nadir error. Middle: MEKF 3-axis attitude errors inside $\pm 3\sigma$ bounds across eclipse shadow (shaded). Bottom: 6-DOF NEES time series (mean 4.91 vs ideal 6.0).}
+\label{fig:p2_mekf}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig04_part2_montecarlo.pdf}
+\caption{200-run realistic Monte Carlo results (0/200 failures). Left: detumbling time distribution. Center: nadir pointing error as estimated on board. The true error is larger: the per-run mean has a median of $0.60^\circ$, a 95th percentile of $1.25^\circ$ and a maximum of $2.08^\circ$, because the filter has no Sun reference in eclipse. The filter was overconfident (mean NEES above 30) in 3 of the 200 runs. Right: minimum reaction wheel speed margin relative to 10,000 RPM limit (min 90.5\%).}
+\label{fig:p2_mc}
+\end{figure}
+
+\section{Part 3: Research-Level Magnetic Control Analysis}
+The full proofs are in a manuscript in preparation and have not been peer reviewed. Here we summarize the theorems, computational benchmarks, and magnetic-only pointing results.
+
+\subsection{Sharp Exponential Decay Rate for Speed-Bounded 3D Fields (Question A)}
+With momentum-scaled B-cross feedback $m = -(\kappa(t)/\|B_b\|^2)(B_b \times J\omega)$, the inertial momentum $x(t) = H_I(t)$ obeys $\dot{x} = -\kappa(t)(I - b(t)b(t)^T)x$ exactly for any $J \succ 0$. For locally Lipschitz $b: [0,\infty) \to S^2$ with $\|\dot{b}\| \le W$ a.e., define $\lambda(\kappa, b) := -\limsup_{t\to\infty}\frac{1}{t}\ln\|\Phi(t,0)\|_2$ and $\Lambda^*(\kappa) := \sup_{\|\dot{b}\| \le W}\lambda(\kappa, b)$.
+
+\begin{enumerate}
+\item \textbf{UGES and fixed-field breakdown [Proven]:} Under persistent excitation $\int_t^{t+T}(I - bb^T)\,d\tau \succeq \beta I$, the strict time-varying Lyapunov function $V(t,x) = \frac{1}{2}\|x\|^2 - \varepsilon x^T \int_t^{t+T}(t+T-\tau)P(\tau)\,d\tau\, x$ proves uniform global exponential stability. For constant $b(t) \equiv b_0$, PE fails and $\lambda(\kappa, b_0) = 0$.
+\item \textbf{Trace ceiling and planar spectrum [Proven]:} Liouville's formula yields $\lambda(\kappa, b) \le \frac{2}{3}\bar{\kappa}$ for every curve. A uniform planar great circle yields $\kappa/2$ for $\kappa < 2W$ and $\frac{\kappa}{2} - \sqrt{\frac{\kappa^2}{4} - W^2}$ for $\kappa \ge 2W$, peaking at $W$ when $\kappa = 2W$.
+\item \textbf{Cone-invariance upper bound [Proven]:} For any $\kappa(t) \ge \kappa_0 \ge 2W$ and any 3D curve with $\|\dot{b}\| \le W$, the quadratic barrier $\psi = \|v\|^2 - z_-^2 u^2$ ($z_- = \frac{\kappa_0}{2W} - \sqrt{\frac{\kappa_0^2}{4W^2}-1}$) remains strictly negative along $x(0) = b(0)$, proving $\lambda(\kappa, b) \le \frac{\kappa_0}{2} - \sqrt{\frac{\kappa_0^2}{4} - W^2}$.
+\item \textbf{Periodic small-gain and large-gain asymptotics [Proven]:} For $T$-periodic $b \in C^3$, $\lambda(\kappa, b) = \kappa\lambda_{\min}(M_P) + O(\kappa^2)$ as $\kappa \to 0^+$, and $\lambda(\kappa, b) = S_v/\kappa + O(\kappa^{-3})$ as $\kappa \to \infty$ (the $O(\kappa^{-2})$ coefficient vanishes identically by periodicity, proved via Riccati contraction).
+\item \textbf{Constant-geodesic-curvature optimum [Proven]:} Small circles of constant geodesic curvature $k_g$ attain $\frac{2}{3}\kappa$ for $\kappa \le \sqrt{27/8}\,W$, with unique global maximum $\sqrt{3/2}\,W \approx 1.224745\,W$ at $\gamma = \sqrt{27/8}$ and tetrahedral colatitude $\cos\theta = 1/3$.
+\item \textbf{Exact supremum and $C^* = 4/3$ phase transition [Proven]:} For every $\kappa \in [\sqrt{27/8}\,W, 2W)$, a $90^\circ$-corner great-circle polygon explicitly attains $\lambda = \frac{2}{3}\kappa$. Consequently $\Lambda^*(\kappa) = \frac{2}{3}\kappa$ on $(0, 2W)$ and drops discontinuously by $\frac{1}{3}W$ at $\kappa = 2W$ to $\frac{\kappa}{2} - \sqrt{\frac{\kappa^2}{4}-W^2}$ for $\kappa \ge 2W$. The sharp universal constant is $C^* = \sup_{\kappa > 0}\Lambda^*(\kappa)/W = \frac{4}{3}$ (unattained at $\kappa = 2W$, approached by $C^\infty$-smoothed curves).
+\item \textbf{Pulsed ON/OFF gain breaks freezing [Proven]:} Switching $\kappa(t) \in \{0, \kappa_{\max}\}$ with OFF interval $\pi/(2W)$ on a planar great circle destroys $O(1/\kappa_{\max})$ freezing and satisfies $\lambda > \frac{2W}{\pi}\ln(\frac{\kappa_{\max}}{eW}) - \frac{8W\ln^2(\kappa_{\max}/W)}{\pi^2\kappa_{\max}} \to \infty$ for all $\kappa_{\max} > 2W$.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig05_part3_sharp_phase_diagram.pdf}
+\caption{Left: exact phase diagram of $\Lambda^*(\kappa)/W$ showing the $C^* = 4/3$ ceiling and $\frac{1}{3}W$ discontinuous jump at $\gamma = 2$. Right: real 51.6$^\circ$ IGRF-13 LEO orbit Floquet decay curve with exact small-gain and $S_v/\kappa$ freezing asymptotes.}
+\label{fig:p3_phase}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig06_part3_orbits_and_pulsed.pdf}
+\caption{Left: LEO inclination sweep (500 km IGRF-13) comparing Floquet-optimal, Avanzini-Giulietti (2012), spectral orbit rule, and speed-matched gains. Right: Theorem 6 pulsed ON/OFF gain vs $O(1/K)$ constant-gain freezing.}
+\label{fig:p3_orbits}
+\end{figure}
+
+\subsection{200-Run Detumbling Law Benchmark and Minimum-Time Lower Bounds}
+Balancing Theorem~3's small-gain and large-gain asymptotes yields the zero-parameter spectral orbit gain rule $\kappa_{\mathrm{spec}} = \sqrt{2\overline{\|\dot{b}\|^2}/\lambda_{\min}(\overline{I - bb^T})}$ with momentum scaling $M = J$. We compared five laws on 200 identical randomized realistic 1U Monte Carlo cases (IGRF-13, disturbances, saturation, blanking, sensor noise), including the state-dependent exponential projection law of Invernizzi and Lovera (2020, Eqs.~42 and 57), alongside CasADi/IPOPT bang-bang minimum-time OCP lower bounds (Table~\ref{tab:p3_mc} and Figure~\ref{fig:p3_mc}). Our zero-ephemeris Question~A law cuts median detumbling time by 22.7\% relative to Avanzini-Giulietti (2012) while using half the magnetic control energy of Willis et al. (2024). The projection law of Invernizzi and Lovera (2020) is the fastest of the five, with a median of 37.76 min.
+
+\begin{table}[H]
+\centering
+\caption{200-run identical realistic 1U Monte Carlo benchmark of five detumbling laws [Supported by Computation].}
+\label{tab:p3_mc}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrr}
+\toprule
+Control Law & Success & Median (min) & Mean (min) & P95 (min) & Med End (deg/s) & Mean $E$ ($\mathrm{A^2 m^4 s}$) \\
+\midrule
+Avanzini-Giulietti (2012) B-cross & 100.0\% & 58.23 & 57.68 & 79.13 & 0.0596 & 4.07 \\
+Invernizzi-Lovera (2020) Projection & 100.0\% & 37.76 & 39.21 & 54.24 & 0.0566 & 6.33 \\
+Willis et al. (2024) Non-Monotonic & 100.0\% & 43.64 & 45.73 & 66.96 & 0.0725 & 12.06 \\
+Question A Spectral Floquet ($M=J$) & 100.0\% & 45.03 & 46.15 & 59.15 & 0.0558 & 5.94 \\
+Question A Angle-Gated Pulsed & 100.0\% & 51.23 & 52.89 & 72.36 & 0.0570 & 11.91 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig07_part3_benchmark_mc.pdf}
+\caption{200-run realistic Monte Carlo benchmark across five detumbling laws (left: CDF with CasADi minimum-time lower bound; right: detumbling speed vs magnetic control energy Pareto front).}
+\label{fig:p3_mc}
+\end{figure}
+
+\subsection{Magnetic-Only Pointing Under Reaction Wheel Failure}
+This section treats an ideal case: perfect attitude knowledge, a field that repeats every orbit, and no drag, solar-pressure or residual-dipole torques. When all three reaction wheels fail, gravity-gradient assisted magnetic nadir pointing on a 500 km $70^\circ$ IGRF-13 orbit ($J = \operatorname{diag}(2.1, 2.4, 1.9)\times 10^{-3}\,\mathrm{kg\cdot m^2}$, following the gravity-gradient ordering $I_y > I_x > I_z$ and periodic Floquet / LQR framework of Wisniewski and Blanke, 1999, and Psiaki, 2001) is linearized into a $T$-periodic 6-state LVLH model ($N = 300$ steps per orbit). Solving the discrete periodic Riccati equation (DPRE) converges in 5 sweeps (relative difference $2.75\times 10^{-14}$). All six closed-loop monodromy Floquet multipliers lie strictly inside the unit circle:
+\begin{equation}
+|\mu| = [0.01788,\; 0.00021,\; 0.00004,\; 0.00004,\; 0.00000,\; 0.00000], \qquad \max_i |\mu_i| = 0.01788 < 1,
+\end{equation}
+verified against a doubled grid ($N = 600$, max multiplier difference $2.42\times 10^{-3}$). On a 5-orbit exact nonlinear quaternion test from a $55.0^\circ$ initial attitude offset with $0.20\,\mathrm{A\cdot m^2}$ saturation, saturated PLQR converges to $0.0000^\circ$ with $E = 7.624\,\mathrm{A^2 m^4 s}$, while receding-horizon CasADi/qpOASES MPC with the periodic DPRE terminal cost converges to $0.0000^\circ$ with $E = 5.152\,\mathrm{A^2 m^4 s}$ (32.4\% lower magnetic energy, Figure~\ref{fig:p3_mag}).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig08_part3_magnetic_pointing.pdf}
+\caption{Magnetic-only pointing under wheel failure. Left: all six closed-loop Floquet multipliers strictly inside the unit circle ($\max|\mu| = 0.01788$). Right: 5-orbit nonlinear quaternion convergence from $55^\circ$ comparing PLQR and CasADi/qpOASES MPC.}
+\label{fig:p3_mag}
+\end{figure}
+
+\section{Flight Validation and Reproducibility}
+Published on-orbit CubeSat flight telemetry validates the simulated timescales, disturbance scales, and observability limits in Parts 1 and 2:
+\begin{itemize}
+\item \textbf{UWE-3 and Multi-CubeSat Survey (600 km SSO; Busch et al., 2015, \emph{Acta Astronautica} 117:73--89; Bangert, 2019):} In-orbit magnetic detumbling reduced an initial $80^\circ/\mathrm{s}$ tumble to $0.735^\circ/\mathrm{s}$ RMS in 40 min (Busch et al., Section~2.3.3, Fig.~19). Direct least-squares fitting to flight rate telemetry ($R^2 = 0.906$, Figs.~9--11) measured an inherent 1U residual magnetic dipole of $\mu = [-0.001, +0.012, -0.045] \pm 0.001\,\mathrm{A\cdot m^2}$ ($\|\mu\| = 0.047\,\mathrm{A\cdot m^2}$, attributed to magnetized stainless-steel antennas), and Bangert~(2019) measured residual dipoles between $23.1$ and $137.2\,\mathrm{mA\cdot m^2}$ across three flying CubeSats. These flight measurements directly justify both our nominal residual dipole ($1.4\,\mathrm{mA\cdot m^2}$) and our elevated stress-test disturbance ($0.025\,\mathrm{A\cdot m^2}$) used to exercise reaction wheel desaturation. Busch et al.~(2015, Section~2.3.1) also report eclipse attitude estimation degradation matching our MEKF eclipse covariance growth.
+\item \textbf{MOVE-II (1U CubeSat, 575 km SSO; Kiesbye et al., 2019):} Flight-validated B-dot detumbled $50^\circ/\mathrm{s} \to 1^\circ/\mathrm{s}$ in 162 min with discrete sampling stability limit $\omega_{\max} = 290^\circ/\mathrm{s}$.
+\item \textbf{MinXSS-1 (3U, $51.6^\circ$ ISS orbit; Mason et al., 2017):} Initial post-deployment detumbling completed within 61 min.
+\item \textbf{UWE-4 (1U, 585 km SSO; Kramer et al., 2020) and Aalto-1 (3U, 505 km SSO; Mughal et al., 2021):} UWE-4 demonstrated a magnetically clean 1U residual dipole below $60\,\mu\mathrm{A\cdot m^2}$, whereas Aalto-1 telemetry confirmed on-orbit residual-dipole spin-up to $105^\circ/\mathrm{s}$ when active magnetic detumbling was disabled.
+\end{itemize}
+
+Every model, dataset, verification gate, animation trajectory, and figure in this report is reproduced from relative paths by running \texttt{reproduce\_all.m} and verified by \texttt{tests/run\_all\_gates.m}.
+
+\end{document}
